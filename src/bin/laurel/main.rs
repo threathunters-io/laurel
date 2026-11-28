@@ -324,8 +324,9 @@ fn write_state(path: &Path, state: &coalesce::State) {
     if let Err(e) = fr
         .rotate()
         .and_then(|_| {
+            let mut w = BufWriter::new(&mut fr);
             json::to_writer(
-                &mut fr,
+                &mut w,
                 &AppState {
                     ts: SystemTime::UNIX_EPOCH
                         .elapsed()
@@ -335,6 +336,7 @@ fn write_state(path: &Path, state: &coalesce::State) {
                 },
             )
             .map_err(|e| e.into())
+            .and_then(|_| w.flush())
         })
         .and_then(|_| fr.flush())
     {
