@@ -6,7 +6,7 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::ops::AddAssign;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -26,6 +26,8 @@ use nix::unistd::{chown, execve, Group, Uid, User};
 use nix::unistd::{setresgid, setresuid};
 
 use caps::{securebits::set_keepcaps, CapSet, Capability};
+
+use exacl::{setfacl, AclEntry, Perm};
 
 use serde::{Deserialize, Serialize};
 
@@ -320,11 +322,28 @@ fn write_state(path: &Path, state: &coalesce::State) {
         state.processes.processes.len(),
         state.processes.current.len(),
     );
-    let mut fr = FileRotate::new(path);
-    if let Err(e) = fr
-        .rotate()
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    if let Err(e) = fs::remove_file(&tmp)
+        .or_else(|e| match e.kind() {
+            io::ErrorKind::NotFound => Ok(()),
+            _ => Err(e),
+        })
         .and_then(|_| {
-            let mut w = BufWriter::new(&mut fr);
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+        })
+        .and_then(|f| {
+            let acl = [
+                AclEntry::allow_user("", Perm::from_bits_truncate(6), None),
+                AclEntry::allow_group("", Perm::from_bits_truncate(4), None),
+                AclEntry::allow_other(Perm::empty(), None),
+            ];
+            setfacl(&[&tmp], &acl, None).map_err(|e| io::Error::new(e.kind(), e))?;
+            let mut w = BufWriter::new(f);
             json::to_writer(
                 &mut w,
                 &AppState {
@@ -338,7 +357,7 @@ fn write_state(path: &Path, state: &coalesce::State) {
             .map_err(|e| e.into())
             .and_then(|_| w.flush())
         })
-        .and_then(|_| fr.flush())
+        .and_then(|_| fs::rename(&tmp, path))
     {
         log::error!("Error writing state file {}: {e}", path.to_string_lossy());
     }
@@ -729,5 +748,27 @@ pub fn main() {
     if let Err(e) = run_app() {
         log::error!("{e:#}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use nix::unistd::mkdtemp;
+    use std::env::temp_dir;
+
+    #[test]
+    fn failed_state_write_keeps_previous_state() {
+        let td = mkdtemp(&temp_dir().join("laurel-test-XXXXXXXX")).expect("can't create temp dir");
+        let path = td.join("state");
+        fs::write(&path, "previous").expect("write");
+        fs::create_dir(td.join("state.tmp")).expect("create_dir");
+        write_state(&path, &coalesce::State::default());
+        assert_eq!(
+            fs::read_to_string(&path).ok().as_deref(),
+            Some("previous"),
+            "previous state should survive a failed write"
+        );
+        fs::remove_dir_all(td).expect("remove_dir_all");
     }
 }
