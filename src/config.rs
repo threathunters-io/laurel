@@ -37,8 +37,6 @@ pub struct Statefile {
         deserialize_with = "deserialize_state_file"
     )]
     pub file: Option<PathBuf>,
-    #[serde(default)]
-    pub generations: u64,
     #[serde(rename = "max-age")]
     #[serde(default = "default_state_max_age")]
     pub max_age: u64,
@@ -50,7 +48,6 @@ impl Default for Statefile {
     fn default() -> Self {
         Self {
             file: default_state_file(),
-            generations: 0,
             max_age: default_state_max_age(),
             write_state_period: None,
         }
@@ -388,7 +385,6 @@ impl Default for Config {
             marker: None,
             state: Statefile {
                 file: Some("state".into()),
-                generations: 3,
                 max_age: 60,
                 write_state_period: None,
             },

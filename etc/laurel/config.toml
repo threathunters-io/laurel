@@ -59,9 +59,6 @@ generations = 10
 # Filename for the state file. Set to empty string to disable keeping
 # state on disk.
 file = "state"
-# Number of generations of the state file to keep for debugging
-# purposes
-generations = 0
 # Number of seconds after which the state file is considered stale.
 max-age = 60
 

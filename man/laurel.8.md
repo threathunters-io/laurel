@@ -126,9 +126,6 @@ events and a list of event ids that have already been processed.
 
 - `file`: Filename for the state file. Set to empty string to disable
   keeping state on disk. Default: `state`
-- `generations`: Number of generations of the state file to keep for
-  debugging purposes. Default: 0; it should only be increased for
-  debugging purposes.
 - `max-age`: Number of seconds after which the state file is
   considered stale. Default: 60
 - `write-state-period`: How often the state file is written to the
