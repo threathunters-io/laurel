@@ -1263,9 +1263,9 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
                 if let Some(p) = previous_self_proc {
                     self.propagate_labels(p, &mut labels);
                 }
-                if let Some(exe) = exe {
-                    self.label_exe(exe, &mut labels)
-                }
+            }
+            if let Some(exe) = exe {
+                self.label_exe(exe, &mut labels)
             }
 
             let mut container_info = None;
@@ -1912,6 +1912,16 @@ mod test {
         )?;
         drop(c);
         assert!(event_to_json(ec.borrow().as_ref().unwrap()).contains(r#"LABELS":["recon"]"#));
+
+        // A process that is first seen on a syscall other than execve
+        let mut c = Coalesce::new(mk_emit(&ec));
+        c.settings.label_exe = Some(LabelMatcher::new(&[("strace", "tracer")])?);
+        process_record(
+            &mut c,
+            strip_enriched(include_bytes!("testdata/record-ptrace.txt")),
+        )?;
+        drop(c);
+        assert!(event_to_json(ec.borrow().as_ref().unwrap()).contains(r#"LABELS":["tracer"]"#));
 
         Ok(())
     }
