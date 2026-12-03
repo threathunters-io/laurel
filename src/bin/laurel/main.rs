@@ -584,10 +584,21 @@ fn run_app() -> Result<(), anyhow::Error> {
 
     loop {
         if hup.load(Ordering::Relaxed) {
-            let buf = input.buffer();
-            let lines = buf.split_inclusive(|c| *c == b'\n');
             log::info!("Got SIGHUP.");
-            for line in lines {
+            // Fill up incomplete line in the input buffer from underlying reader
+            let mut pending = input.buffer().to_vec();
+            input.consume(pending.len());
+            if pending.last().is_some_and(|c| *c != b'\n') {
+                let raw = input.get_mut();
+                let mut c = [0u8];
+                while raw.read(&mut c).context("read from stdin")? == 1 {
+                    pending.push(c[0]);
+                    if c[0] == b'\n' {
+                        break;
+                    }
+                }
+            }
+            for line in pending.split_inclusive(|c| *c == b'\n') {
                 if let Err(e) = coalesce.process_line(line) {
                     if let Some(ref mut l) = error_logger {
                         l.write_all(line)
