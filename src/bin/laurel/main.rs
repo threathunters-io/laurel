@@ -22,7 +22,7 @@ use nix::sys::{
     signal::{sigprocmask, SigSet, SigmaskHow::*, Signal::*},
     sysinfo::sysinfo,
 };
-use nix::unistd::{chown, execve, Group, Uid, User};
+use nix::unistd::{chown, Group, Uid, User};
 use nix::unistd::{setresgid, setresuid};
 
 use caps::{securebits::set_keepcaps, CapSet, Capability};
@@ -61,11 +61,95 @@ fn get_cpu_stats() -> Option<CPUStats> {
     })
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default, Clone, Serialize)]
 struct Stats {
     lines: u64,
     events: u64,
     errors: u64,
+}
+
+struct StatsReport {
+    stats: Stats,
+    overall_stats: Stats,
+    last_report: SystemTime,
+    cpu_stats: CPUStats,
+}
+
+impl Default for StatsReport {
+    fn default() -> Self {
+        Self {
+            stats: Stats::default(),
+            overall_stats: Stats::default(),
+            last_report: SystemTime::now(),
+            cpu_stats: CPUStats::default(),
+        }
+    }
+}
+
+impl StatsReport {
+    fn log_periodic(&mut self, config: &Config) {
+        // Output status information about Laurel every "statusreport_period_t" time (configurable)
+        if let Some(d) = config.statusreport_period.map(Duration::from_secs) {
+            let elapsed = self.last_report.elapsed().unwrap_or_default();
+            if d.as_secs() > 0 && elapsed >= d {
+                log::info!("Laurel version {} ({})", laurel::VERSION, build_id());
+                let Stats {
+                    lines,
+                    events,
+                    errors,
+                } = &self.stats;
+                log::info!(
+                    "Parsing stats (until now): processed {lines} lines {events} events with {errors} errors in total",
+                );
+                log::info!(
+                    "Running with EUID {} using config {config}",
+                    Uid::effective().as_raw(),
+                );
+                if let Some(new_cpu_stats) = get_cpu_stats() {
+                    let elapsed = elapsed.as_secs_f64();
+                    let usr_percent = 100.
+                        * new_cpu_stats
+                            .utime
+                            .saturating_sub(self.cpu_stats.utime)
+                            .as_secs_f64()
+                        / elapsed;
+                    let sys_percent = 100.
+                        * new_cpu_stats
+                            .utime
+                            .saturating_sub(self.cpu_stats.stime)
+                            .as_secs_f64()
+                        / elapsed;
+                    let percent = usr_percent + sys_percent;
+                    log::info!("CPU usage over span={elapsed:.1}s usr={usr_percent:4.2}%, sys={sys_percent:4.2}%, combined={percent:4.2}%");
+                    self.cpu_stats = new_cpu_stats;
+                } else {
+                    log::warn!("Could not determine CPU usage stats");
+                }
+                self.overall_stats += self.stats.clone();
+                self.stats = Stats::default();
+                self.last_report = SystemTime::now();
+            }
+        }
+    }
+
+    fn log_exit(&self, config: &Config, argv0: &str) {
+        // If periodical reports were enabled, stats only contains temporary statistics.
+        let mut stats = &self.stats;
+        if let Some(d) = config.statusreport_period.map(Duration::from_secs) {
+            if d.as_secs() > 0 {
+                stats = &self.overall_stats;
+            }
+        }
+        let Stats {
+            lines,
+            events,
+            errors,
+        } = &stats;
+
+        log::info!(
+            "Stopped {argv0} processed {lines} lines {events} events with {errors} errors in total",
+        );
+    }
 }
 
 // Overload the += operator.
@@ -363,6 +447,53 @@ fn write_state(path: &Path, state: &coalesce::State) {
     }
 }
 
+/// Feed the rest of `input` to `coalesce`. If `input` does not
+/// contain a full line at the end, an attempt is made to read the
+/// rest of the line by reading single bytes from the underlying
+/// reader.
+fn feed_input_buffer<R: Read>(
+    input: &mut BufReader<R>,
+    coalesce: &mut Coalesce,
+    error_logger: &mut Option<FileRotate>,
+) {
+    let mut pending = input.buffer().to_vec();
+    input.consume(pending.len());
+    if pending.last().is_some_and(|c| *c != b'\n') {
+        let raw = input.get_mut();
+        let mut c = [0u8];
+        while let Ok(1) = raw.read(&mut c) {
+            pending.push(c[0]);
+            if c[0] == b'\n' {
+                break;
+            }
+        }
+    }
+    for line in pending.split_inclusive(|c| *c == b'\n') {
+        if let Err(e) = coalesce.process_line(line) {
+            if let Some(ref mut l) = error_logger {
+                let _ = l.write_all(line).and_then(|_| l.flush());
+            }
+            let line = String::from_utf8_lossy(line).replace('\n', "");
+            log::warn!("Error {e} processing msg: {line}");
+        }
+    }
+    coalesce.flush();
+}
+
+fn re_exec() -> ! {
+    use std::os::unix::process::CommandExt;
+
+    log::info!("Restarting...");
+    let args = env::args_os().collect::<Vec<_>>();
+    let current_exe = env::current_exe().unwrap_or_else(|_| args[0].clone().into());
+    let e = std::process::Command::new(&current_exe)
+        .args(args)
+        .envs(env::vars_os())
+        .exec();
+    log::error!("Failed to re-exec {}: {e}", current_exe.to_string_lossy());
+    std::process::exit(1);
+}
+
 fn run_app() -> Result<(), anyhow::Error> {
     let args: Vec<String> = env::args().collect();
 
@@ -568,15 +699,10 @@ fn run_app() -> Result<(), anyhow::Error> {
     }
 
     let mut line: Vec<u8> = Vec::new();
-    let mut cpu_stats = CPUStats::default();
-    let mut stats = Stats::default();
-    let mut overall_stats = Stats::default();
-
-    let statusreport_period = config.statusreport_period.map(Duration::from_secs);
-    let mut statusreport_last_t = SystemTime::now();
 
     let write_state_period = config.state.write_state_period.map(Duration::from_secs);
     let mut write_state_last_t = SystemTime::now();
+    let mut report = StatsReport::default();
 
     sigprocmask(SIG_UNBLOCK, Some(&SigSet::from_iter([SIGHUP])), None)?;
     let hup = Arc::new(AtomicBool::new(false));
@@ -585,52 +711,11 @@ fn run_app() -> Result<(), anyhow::Error> {
     loop {
         if hup.load(Ordering::Relaxed) {
             log::info!("Got SIGHUP.");
-            // Fill up incomplete line in the input buffer from underlying reader
-            let mut pending = input.buffer().to_vec();
-            input.consume(pending.len());
-            if pending.last().is_some_and(|c| *c != b'\n') {
-                let raw = input.get_mut();
-                let mut c = [0u8];
-                while raw.read(&mut c).context("read from stdin")? == 1 {
-                    pending.push(c[0]);
-                    if c[0] == b'\n' {
-                        break;
-                    }
-                }
-            }
-            for line in pending.split_inclusive(|c| *c == b'\n') {
-                if let Err(e) = coalesce.process_line(line) {
-                    if let Some(ref mut l) = error_logger {
-                        l.write_all(line)
-                            .and_then(|_| l.flush())
-                            .context("write log")?;
-                    }
-                    let line = String::from_utf8_lossy(line).replace('\n', "");
-                    log::warn!("Error {e} processing msg: {line}");
-                }
-            }
-
+            feed_input_buffer(&mut input, &mut coalesce, &mut error_logger);
             if let Some(p) = statefile_path.as_ref() {
                 write_state(p, coalesce.state());
-            } else {
-                coalesce.flush();
             }
-
-            log::info!("Restarting...");
-            use std::ffi::CString;
-            let argv: Vec<CString> = env::args().map(|a| CString::new(a).unwrap()).collect();
-            let env: Vec<CString> = env::vars()
-                .map(|(k, v)| CString::new(format!("{k}={v}")).unwrap())
-                .collect();
-
-            {
-                let capabilities =
-                    [Capability::CAP_SYS_PTRACE, Capability::CAP_DAC_READ_SEARCH].into();
-                if let Err(e) = caps::set(None, CapSet::Ambient, &capabilities) {
-                    log::warn!("could not set ambient capabilities: {e}");
-                }
-            }
-            execve(&argv[0], &argv, &env)?;
+            re_exec();
         }
 
         line.clear();
@@ -647,9 +732,9 @@ fn run_app() -> Result<(), anyhow::Error> {
             l.output.flush()?;
         }
 
-        stats.lines += 1;
+        report.stats.lines += 1;
         if let Err(e) = coalesce.process_line(&line) {
-            stats.errors += 1;
+            report.stats.errors += 1;
             if let Some(ref mut l) = error_logger {
                 l.write_all(&line)
                     .and_then(|_| l.flush())
@@ -660,45 +745,7 @@ fn run_app() -> Result<(), anyhow::Error> {
             continue;
         }
 
-        // Output status information about Laurel every "statusreport_period_t" time (configurable)
-        if let Some(statusreport_period_t) = statusreport_period {
-            if statusreport_period_t.as_secs() > 0
-                && statusreport_last_t.elapsed()? >= statusreport_period_t
-            {
-                log::info!("Laurel version {} ({})", laurel::VERSION, build_id());
-                log::info!(
-                    "Parsing stats (until now): processed {} lines {} events with {} errors in total",
-                    stats.lines, stats.events, stats.errors );
-                log::info!(
-                    "Running with EUID {} using config {}",
-                    Uid::effective().as_raw(),
-                    config
-                );
-                if let Some(new_cpu_stats) = get_cpu_stats() {
-                    let elapsed = statusreport_last_t.elapsed()?.as_secs_f64();
-                    let usr_percent = 100.
-                        * new_cpu_stats
-                            .utime
-                            .saturating_sub(cpu_stats.utime)
-                            .as_secs_f64()
-                        / elapsed;
-                    let sys_percent = 100.
-                        * new_cpu_stats
-                            .utime
-                            .saturating_sub(cpu_stats.stime)
-                            .as_secs_f64()
-                        / elapsed;
-                    let percent = usr_percent + sys_percent;
-                    log::info!("CPU usage over span={elapsed:.1}s usr={usr_percent:4.2}%, sys={sys_percent:4.2}%, combined={percent:4.2}%");
-                    cpu_stats = new_cpu_stats;
-                } else {
-                    log::warn!("Could not determine CPU usage stats");
-                }
-                overall_stats += stats;
-                stats = Stats::default();
-                statusreport_last_t = SystemTime::now();
-            }
-        }
+        report.log_periodic(&config);
 
         if let (Some(p), Some(period)) = (statefile_path.as_ref(), &write_state_period) {
             if write_state_last_t.elapsed()? >= *period {
@@ -708,24 +755,12 @@ fn run_app() -> Result<(), anyhow::Error> {
         }
     }
 
+    coalesce.flush();
     if let Some(p) = statefile_path.as_ref() {
         write_state(p, coalesce.state());
     }
 
-    // If periodical reports were enabled, stats only contains temporary statistics.
-    if let Some(statusreport_period_t) = statusreport_period {
-        if statusreport_period_t.as_secs() > 0 {
-            stats = overall_stats;
-        }
-    }
-
-    log::info!(
-        "Stopped {} processed {} lines {} events with {} errors in total",
-        args[0],
-        stats.lines,
-        stats.events,
-        stats.errors,
-    );
+    report.log_exit(&config, &args[0]);
 
     Ok(())
 }
