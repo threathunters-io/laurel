@@ -5,10 +5,13 @@ use std::str::FromStr;
 
 use bstr::ByteSlice;
 use faster_hex::hex_decode;
+use hmac::{Hmac, Mac};
 use linux_audit_parser::*;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
+use sha2::Sha256;
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::label_matcher::LabelMatcher;
 use crate::procfs;
@@ -24,6 +27,80 @@ pub struct ContainerInfo {
 pub enum ProcessKey {
     Event(EventID),
     Observed { time: u64, pid: u32 },
+}
+
+pub struct GuidGenerator {
+    mac: Hmac<Sha256>,
+    boot_id: Uuid,
+}
+
+impl GuidGenerator {
+    pub fn from_system() -> Result<Self, Box<dyn std::error::Error>> {
+        let machine_id = std::fs::read_to_string("/etc/machine-id")
+            .map_err(|e| format!("cannot read /etc/machine-id: {e}"))?;
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map_err(|e| format!("cannot read boot ID: {e}"))?;
+        Self::from_ids(&machine_id, &boot_id)
+    }
+
+    fn from_ids(machine_id: &str, boot_id: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let machine_id = Uuid::parse_str(machine_id.trim()).map_err(|_| "invalid machine ID")?;
+        let boot_id = Uuid::parse_str(boot_id.trim()).map_err(|_| "invalid boot ID")?;
+        if machine_id.is_nil() {
+            return Err("machine ID must not be nil".into());
+        }
+        if boot_id.is_nil() {
+            return Err("boot ID must not be nil".into());
+        }
+        Ok(Self {
+            mac: Hmac::<Sha256>::new_from_slice(machine_id.as_bytes())
+                .map_err(|_| "failed to initialize GUID HMAC")?,
+            boot_id,
+        })
+    }
+
+    pub fn generate(&self, key: ProcessKey) -> Uuid {
+        let mut mac = self.mac.clone();
+        mac.update(b"laurel-process-guid-v1\0");
+        mac.update(self.boot_id.as_bytes());
+        match key {
+            ProcessKey::Event(id) => {
+                mac.update(b"event\0");
+                mac.update(&id.timestamp.to_be_bytes());
+                mac.update(&id.sequence.to_be_bytes());
+            }
+            ProcessKey::Observed { time, pid } => {
+                mac.update(b"observed\0");
+                mac.update(&time.to_be_bytes());
+                mac.update(&pid.to_be_bytes());
+            }
+        }
+        Self::finish(mac)
+    }
+
+    pub fn session_guid(&self, session: u32) -> Uuid {
+        let mut mac = self.mac.clone();
+        mac.update(b"laurel-audit-session-guid-v1\0");
+        mac.update(self.boot_id.as_bytes());
+        mac.update(&session.to_be_bytes());
+        Self::finish(mac)
+    }
+
+    fn finish(mac: Hmac<Sha256>) -> Uuid {
+        let digest = mac.finalize().into_bytes();
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        Uuid::new_v8(bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::from_ids(
+            "01010101010101010101010101010101",
+            "02020202-0202-0202-0202-020202020202",
+        )
+        .unwrap()
+    }
 }
 
 impl Display for ProcessKey {
@@ -242,12 +319,7 @@ impl ProcTable {
                     pt.insert(proc);
                 }
             }
-            // build parent/child relationships
-            for proc in pt.processes.values_mut() {
-                if proc.parent.is_none() {
-                    proc.parent = pt.current.get(&proc.pid).cloned();
-                }
-            }
+            pt.link_observed_parents();
         }
 
         if let Some(label_exe) = &label_exe {
@@ -260,6 +332,22 @@ impl ProcTable {
         }
 
         Ok(pt)
+    }
+
+    fn link_observed_parents(&mut self) {
+        for proc in self.processes.values_mut() {
+            if proc.parent.is_none() && proc.pid != proc.ppid {
+                proc.parent = self.current.get(&proc.ppid).copied().filter(|parent| {
+                    match (parent, proc.key) {
+                        (
+                            ProcessKey::Observed { time: p, .. },
+                            ProcessKey::Observed { time, .. },
+                        ) => *p <= time,
+                        _ => *parent < proc.key,
+                    }
+                });
+            }
+        }
     }
 
     pub fn insert(&mut self, proc: Process) {
@@ -369,6 +457,109 @@ impl ProcTable {
 mod tests {
     use super::*;
     use std::error::Error;
+    #[test]
+    fn process_guid_identity() {
+        let generator = GuidGenerator::for_test();
+        let original = ProcessKey::Observed { time: 100, pid: 7 };
+        let reused = ProcessKey::Observed { time: 101, pid: 7 };
+        let exec = ProcessKey::Event(EventID {
+            timestamp: 100,
+            sequence: 7,
+        });
+        let guid = generator.generate(original);
+        assert_eq!(guid.get_version_num(), 8);
+        assert_eq!(guid.to_string(), "9bd1f464-4346-82c7-bca8-4a5162f7e7b3");
+        assert_eq!(generator.generate(original), guid);
+        assert_ne!(generator.generate(reused), guid);
+        assert_ne!(generator.generate(exec), guid);
+        let mut other_boot = GuidGenerator::for_test();
+        other_boot.boot_id = Uuid::from_bytes([3; 16]);
+        assert_ne!(other_boot.generate(original), guid);
+        let other_host = GuidGenerator::from_ids(
+            "03030303030303030303030303030303",
+            "02020202-0202-0202-0202-020202020202",
+        )
+        .unwrap();
+        assert_ne!(other_host.generate(original), guid);
+    }
+
+    #[test]
+    fn session_guid_identity() {
+        let generator = GuidGenerator::for_test();
+        let guid = generator.session_guid(42);
+        assert_eq!(guid.get_version_num(), 8);
+        assert_eq!(GuidGenerator::for_test().session_guid(42), guid);
+        assert_ne!(generator.session_guid(43), guid);
+        assert_ne!(
+            generator.generate(ProcessKey::Observed { time: 0, pid: 42 }),
+            guid
+        );
+        let mut other_boot = GuidGenerator::for_test();
+        other_boot.boot_id = Uuid::from_bytes([3; 16]);
+        assert_ne!(other_boot.session_guid(42), guid);
+        let other_host = GuidGenerator::from_ids(
+            "03030303030303030303030303030303",
+            "02020202-0202-0202-0202-020202020202",
+        )
+        .unwrap();
+        assert_ne!(other_host.session_guid(42), guid);
+    }
+
+    #[test]
+    fn process_guid_rejects_invalid_system_ids() {
+        let machine_id = "01010101010101010101010101010101";
+        let boot_id = "68d1489a-e389-4c40-b87b-cf465d41bd53";
+        assert!(GuidGenerator::from_ids("", boot_id).is_err());
+        assert!(GuidGenerator::from_ids(machine_id, "invalid").is_err());
+        assert!(GuidGenerator::from_ids("00000000000000000000000000000000", boot_id).is_err());
+        assert!(
+            GuidGenerator::from_ids(machine_id, "00000000-0000-0000-0000-000000000000").is_err()
+        );
+    }
+
+    #[test]
+    fn process_guid_parses_linux_system_ids() {
+        let generator = GuidGenerator::from_ids(
+            "01010101010101010101010101010101\n",
+            "68d1489a-e389-4c40-b87b-cf465d41bd53\n",
+        )
+        .unwrap();
+        assert_eq!(
+            generator.boot_id.to_string(),
+            "68d1489a-e389-4c40-b87b-cf465d41bd53"
+        );
+    }
+
+    #[test]
+    fn observed_parent_links() {
+        let mut table = ProcTable::default();
+        let parent = Process {
+            key: ProcessKey::Observed { time: 10, pid: 5 },
+            pid: 5,
+            ppid: 0,
+            ..Default::default()
+        };
+        let child = Process {
+            key: ProcessKey::Observed { time: 10, pid: 4 },
+            pid: 4,
+            ppid: 5,
+            ..Default::default()
+        };
+        let older_child = Process {
+            key: ProcessKey::Observed { time: 9, pid: 6 },
+            pid: 6,
+            ppid: 5,
+            ..Default::default()
+        };
+        table.insert(parent.clone());
+        table.insert(child.clone());
+        table.insert(older_child.clone());
+        table.link_observed_parents();
+        assert_eq!(table.get_key(&child.key).unwrap().parent, Some(parent.key));
+        assert_eq!(table.get_key(&parent.key).unwrap().parent, None);
+        assert_eq!(table.get_key(&older_child.key).unwrap().parent, None);
+    }
+
     #[test]
     fn show_processes() -> Result<(), Box<dyn Error>> {
         let pt = ProcTable::from_proc(None, &HashSet::new())?;

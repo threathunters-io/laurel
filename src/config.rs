@@ -138,6 +138,10 @@ pub struct Enrich {
     pub systemd: bool,
     #[serde(default = "true_value")]
     pub pid: bool,
+    #[serde(default, rename = "process-guid")]
+    pub process_guid: bool,
+    #[serde(default, rename = "session-guid")]
+    pub session_guid: bool,
     #[serde(default = "true_value", rename = "spawned-by")]
     pub spawned_by: bool,
     #[serde(default, rename = "ppid-verbose")]
@@ -178,6 +182,8 @@ impl Default for Enrich {
             container_info: false,
             systemd: true,
             pid: true,
+            process_guid: false,
+            session_guid: false,
             ppid_verbose: false,
             spawned_by: true,
             script: true,
@@ -459,6 +465,8 @@ impl Config {
             enrich_container_info: self.enrich.container_info,
             enrich_systemd: self.enrich.systemd,
             enrich_pid: self.enrich.pid,
+            enrich_process_guid: self.enrich.process_guid,
+            enrich_session_guid: self.enrich.session_guid,
             enrich_ppid_verbose: self.enrich.ppid_verbose,
             enrich_spawned_by: self.enrich.spawned_by,
             enrich_script: self.enrich.script,
@@ -556,6 +564,8 @@ read-users = ["splunk"]
     #[test]
     fn parse_defaults() {
         let cfg_default = toml::de::from_str::<Config>("").unwrap();
+        assert!(!cfg_default.make_coalesce_settings().enrich_process_guid);
+        assert!(!cfg_default.make_coalesce_settings().enrich_session_guid);
         println!("{}", toml::to_string(&cfg_default).unwrap());
 
         println!("--------------------");
@@ -577,6 +587,16 @@ read-users = ["splunk"]
         println!("{}", toml::to_string(&cfg_empty_sections).unwrap());
 
         assert!(toml::to_string(&cfg_default) == toml::to_string(&cfg_empty_sections));
+    }
+
+    #[test]
+    fn process_guid_config() {
+        let config: Config = toml::de::from_str("[enrich]\nprocess-guid = true\n").unwrap();
+        assert!(config.make_coalesce_settings().enrich_process_guid);
+        assert!(!config.make_coalesce_settings().enrich_session_guid);
+        let config: Config = toml::de::from_str("[enrich]\nsession-guid = true\n").unwrap();
+        assert!(config.make_coalesce_settings().enrich_session_guid);
+        assert!(!config.make_coalesce_settings().enrich_process_guid);
     }
 
     #[test]

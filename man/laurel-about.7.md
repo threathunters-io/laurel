@@ -97,6 +97,14 @@ The process tracking information can be used to enrich fields containing process
 
 To reconstruct a process-tree-like structure from `Laurel`'s audit logs, the `SYSCALL.SPAWNED_BY.*` enrichment is most useful.
 
+Optional `enrich.process-guid` and `enrich.session-guid` settings add UUID v8
+identifiers for process instances (`GUID`) and audit sessions (`SES_GUID`).
+They are derived from the local machine ID, boot ID and tracked identity,
+and do not match Sysmon GUIDs. Process GUIDs change on exec and may change
+after a restart without saved state; session GUIDs are stable within a boot
+unless audit session IDs wrap. Both settings are intended for live local
+audit data.
+
 If a process has been started using a combination of `fork` and `exec` syscalls, `SYSCALL.SPAWNED_BY` contains information from the parent process referred to by `SYSCALL.ppid` when the `exec` call was observed. If the process was created from a previously observed process using a plain `exec` syscall, this record contains information from that previous process with the same `pid`. Fields include `EVENT_ID`/`START_TIME`, `comm`, `exe`, and `pid`.
 
 ### Volume reduction: Filtering out events
