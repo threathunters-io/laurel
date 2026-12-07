@@ -100,6 +100,10 @@ drop-raw = false
 
 # Add context (event-id, comm, exe, ppid) for *pid entries
 pid = true
+# Add a UUID v8 process-instance GUID to process enrichment fields.
+# process-guid = false
+# Add a UUID v8 for valid Linux Audit session IDs in ses fields.
+# session-guid = false
 # Log comm, exe, ppid as part of SYSCALL.PPID. Deprecated.
 ppid-verbose = false
 # Add SYSCALL.SPAWNED_BY.* enrichment about the process responsible

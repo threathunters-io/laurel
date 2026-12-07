@@ -166,6 +166,10 @@ Options that can be configured here actually add information to events
 - `container_info`: Add container information as top-level
   `CONTAINER_INFO` key. Deprecated; default: false
 - `pid`: Add context information for process IDs. Default: true
+- `process-guid`: Add a UUID v8 as `GUID` in process-ID and
+  `SPAWNED_BY` enrichments. Changes on exec. Default: false
+- `session-guid`: Add a UUID v8 as `SES_GUID` for Linux Audit `ses`
+  values. Unset session IDs are omitted. Default: false
 - `ppid-verbose`: As part of the `SYSCALL.PPID.*` enrichment, the first
   event ID referring to the parent process or its start time is
   logged. If this option is set, the `comm`, `exe`, and `ppid` fields

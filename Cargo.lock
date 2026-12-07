@@ -522,6 +522,7 @@ dependencies = [
  "thiserror",
  "tinyvec",
  "toml",
+ "uuid",
 ]
 
 [[package]]
