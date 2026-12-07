@@ -373,7 +373,7 @@ mod tests {
     fn show_processes() -> Result<(), Box<dyn Error>> {
         let pt = ProcTable::from_proc(None, &HashSet::new())?;
         for p in pt.processes {
-            println!("{:?}", &p);
+            println!("{:?}", p);
         }
         Ok(())
     }

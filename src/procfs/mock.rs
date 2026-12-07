@@ -36,7 +36,7 @@ impl Proctable {
         self.0.lock().unwrap().insert(pid, p);
     }
     pub fn remove(&self, pid: &u32) {
-        self.0.lock().unwrap().remove(&pid);
+        self.0.lock().unwrap().remove(pid);
     }
     fn modify(&self, pid: &u32, proc: impl FnOnce(&mut Process)) {
         if let Some(p) = self.0.lock().unwrap().get_mut(pid) {
