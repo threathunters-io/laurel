@@ -203,8 +203,10 @@ impl ExeHashCache {
 pub struct Coalesce<'a, 'ev> {
     /// Serializable state
     state: State<'ev>,
-    /// Timestamp for next cleanup
+    /// Timestamp for next regular cleanup
     next_expire: Option<u64>,
+    /// Latest event timestamp processed
+    last_ts: Option<u64>,
     /// Output function
     emit_fn: Box<dyn 'a + FnMut(&Event<'ev>)>,
     /// Cache for exe hashes
@@ -473,6 +475,7 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
         Coalesce {
             state: State::default(),
             next_expire: None,
+            last_ts: None,
             emit_fn: Box::new(emit_fn),
             exe_hash_cache: None,
             // let max = self.settings.enrich_exe_hash_cache_entries;
@@ -581,9 +584,9 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
         Ok(())
     }
 
-    /// Flush out events
+    /// Emit events older than `EXPIRE_INFLIGHT_TIMEOUT`
     ///
-    /// Called every EXPIRE_PERIOD ms and when Coalesce is destroyed.
+    /// Called every `EXPIRE_PERIOD` ms and when `flush` is called.
     fn expire_inflight(&mut self, now: u64) {
         let mut events = vec![];
         self.state.inflight.retain(|EventKey(_, id), event| {
@@ -1420,6 +1423,10 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
         let mut msg = parse(line, skip_enriched).map_err(CoalesceError::Parse)?;
         let event_key = EventKey(msg.node.clone(), msg.id);
 
+        if self.last_ts.unwrap_or_default() < msg.id.timestamp {
+            self.last_ts = Some(msg.id.timestamp);
+        }
+
         // clean out state every EXPIRE_PERIOD
         match self.next_expire {
             Some(t) if t < msg.id.timestamp => {
@@ -1496,15 +1503,21 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
         Ok(())
     }
 
-    /// Flush all in-flight event data, including partial events
+    /// Flush in-flight event data and list of recently processed
+    /// event IDs.
     pub fn flush(&mut self) {
-        self.expire_inflight(u64::MAX);
+        if let Some(last_ts) = self.last_ts {
+            self.expire_inflight(last_ts);
+            self.expire_done(last_ts);
+            self.next_expire = Some(last_ts + EXPIRE_PERIOD);
+        }
     }
-}
 
-impl Drop for Coalesce<'_, '_> {
-    fn drop(&mut self) {
-        self.flush();
+    /// Flush all event data, including all partial events.
+    pub fn flush_all(&mut self) {
+        self.expire_inflight(u64::MAX);
+        self.state.done.clear();
+        self.next_expire = None;
     }
 }
 
@@ -2298,10 +2311,7 @@ mod test {
         c.settings = s;
 
         process_record(&mut c, include_bytes!("testdata/proc-trace-dpkg-l.txt")).unwrap();
-
-        drop(c);
-
-        // process_record(&mut c, include_bytes!("testdata/proc-trace-dpkg-l.txt")).unwrap();
+        c.flush_all();
 
         let events = events.borrow();
 
@@ -2339,9 +2349,9 @@ mod test {
         procfs::PROCTABLE.insert(1578539, 3822680);
         procfs::PROCTABLE.insert(1578539, 3822680);
         procfs::PROCTABLE.insert(1578540, 1578539);
-        process_record(&mut c, include_bytes!("testdata/fork-sleep-exec.txt")).unwrap();
 
-        drop(c);
+        process_record(&mut c, include_bytes!("testdata/fork-sleep-exec.txt")).unwrap();
+        c.flush_all();
 
         let events = events.borrow();
 
