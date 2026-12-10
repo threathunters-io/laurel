@@ -4,7 +4,7 @@ version = "0.8.2"
 authors = ["Hilko Bengen <bengen@hilluzination.de>",
            "Sergej Schmidt <sergej@msgpeek.net>"]
 edition = "2021"
-rust-version = "1.70"
+rust-version = "1.85"
 description = "Transform Linux Audit logs for SIEM usage"
 homepage = "https://github.com/threathunters-io/laurel"
 repository = "https://github.com/threathunters-io/laurel"
@@ -23,7 +23,6 @@ serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = { version = "2", features = ["serde"] }
 toml =  { version = ">= 0.9", default-features = false, features = ["parse", "display", "serde"] }
 nix = { version = ">= 0.26", features = ["user", "fs", "time", "process", "signal"]}
-libc = "0.2"
 exacl = ">= 0.6"
 regex = { version = "1", default-features = false, features = [ "std", "perf", "unicode" ] }
 signal-hook = { version = ">= 0.3", default-features = false }

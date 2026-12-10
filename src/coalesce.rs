@@ -1346,7 +1346,7 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
             .intersection(&self.settings.filter_labels)
             .next()
             .is_some();
-        *filter_event &= !(first_per_process && !self.settings.filter_first_per_process);
+        *filter_event &= !first_per_process || self.settings.filter_first_per_process;
 
         // No point in adding translations / enrichments to record if
         // we are going to filter anyway.
