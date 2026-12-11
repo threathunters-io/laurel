@@ -19,7 +19,7 @@ use crate::constants::{ARCH_NAMES, SYSCALL_NAMES, URING_OPS};
 use crate::env_matcher::EnvMatcher;
 use crate::hash::Sha256Writer;
 use crate::label_matcher::LabelMatcher;
-use crate::proc::{self, ContainerInfo, ProcTable, Process, ProcessKey};
+use crate::proc::{self, ContainerInfo, GuidGenerator, ProcTable, Process, ProcessKey};
 use crate::procfs;
 use crate::sockaddr::{SocketAddr, SocketAddrMatcher};
 use crate::types::*;
@@ -69,6 +69,8 @@ pub struct Settings {
     pub enrich_container_info: bool,
     pub enrich_systemd: bool,
     pub enrich_pid: bool,
+    pub enrich_process_guid: bool,
+    pub enrich_session_guid: bool,
     pub enrich_ppid_verbose: bool,
     pub enrich_spawned_by: bool,
     pub enrich_script: bool,
@@ -113,6 +115,8 @@ impl Default for Settings {
             enrich_container_info: false,
             enrich_systemd: false,
             enrich_pid: true,
+            enrich_process_guid: false,
+            enrich_session_guid: false,
             enrich_ppid_verbose: false,
             enrich_spawned_by: true,
             enrich_script: true,
@@ -211,6 +215,7 @@ pub struct Coalesce<'a, 'ev> {
     emit_fn: Box<dyn 'a + FnMut(&Event<'ev>)>,
     /// Cache for exe hashes
     exe_hash_cache: Option<ExeHashCache>,
+    guid_generator: Option<GuidGenerator>,
 
     pub settings: Settings,
 }
@@ -478,6 +483,7 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
             last_ts: None,
             emit_fn: Box::new(emit_fn),
             exe_hash_cache: None,
+            guid_generator: None,
             // let max = self.settings.enrich_exe_hash_cache_entries;
             settings: Settings::default(),
         }
@@ -485,6 +491,18 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
 
     pub fn with_settings(mut self, settings: Settings) -> Self {
         self.settings = settings;
+        self.guid_generator =
+            if self.settings.enrich_process_guid || self.settings.enrich_session_guid {
+                match GuidGenerator::from_system() {
+                    Ok(generator) => Some(generator),
+                    Err(err) => {
+                        log::error!("GUID enrichment disabled: {err}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
         self.exe_hash_cache = Some(ExeHashCache::new(
             self.settings.enrich_exe_hash_cache_entries,
         ));
@@ -614,6 +632,12 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
                 let (sec, msec) = (time / 1000, time % 1000);
                 m.push(("START_TIME".into(), format!("{sec}.{msec:03}").into()));
             }
+        }
+        if let (true, Some(generator)) = (self.settings.enrich_process_guid, &self.guid_generator) {
+            m.push((
+                "GUID".into(),
+                generator.generate(proc.key).to_string().into(),
+            ));
         }
         if name == b"pid" {
             if let (true, Some(container_info)) =
@@ -852,6 +876,14 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
                     }
                 }
                 if let Some(spawner_proc) = self.state.processes.get_key(&spawner_key) {
+                    if let (true, Some(generator)) =
+                        (self.settings.enrich_process_guid, &self.guid_generator)
+                    {
+                        m.push((
+                            "GUID".into(),
+                            generator.generate(spawner_key).to_string().into(),
+                        ));
+                    }
                     m.push(("pid".into(), Value::from(spawner_proc.pid as i64)));
                     if let Some(comm) = &spawner_proc.comm {
                         m.push(("comm".into(), Value::from(comm.as_slice())));
@@ -1119,6 +1151,30 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
                 (_, EventValues::Single(rv)) => self.enrich_generic(rv),
                 (_, EventValues::Multi(rvs)) => {
                     rvs.iter_mut().for_each(|rv| self.enrich_generic(rv))
+                }
+            }
+        }
+
+        if let (true, Some(generator)) = (self.settings.enrich_session_guid, &self.guid_generator) {
+            let enrich_session = |body: &mut Body| {
+                if let Some(Value::Number(Number::Dec(session))) = body.get("ses") {
+                    if let Ok(session) = u32::try_from(*session) {
+                        if session != u32::MAX {
+                            let key = match &self.settings.enrich_prefix {
+                                Some(prefix) => Key::Name(NVec::from_iter(
+                                    prefix.bytes().chain(b"ses_guid".iter().copied()),
+                                )),
+                                None => Key::Literal("SES_GUID"),
+                            };
+                            body.push((key, generator.session_guid(session).to_string().into()));
+                        }
+                    }
+                }
+            };
+            for value in ev.body.values_mut() {
+                match value {
+                    EventValues::Single(body) => enrich_session(body),
+                    EventValues::Multi(bodies) => bodies.iter_mut().for_each(&enrich_session),
                 }
             }
         }
@@ -1572,6 +1628,101 @@ mod test {
             line.push('\n');
             c.process_line(line.as_bytes())?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn process_guid_correlates_parent_exec_and_restart() -> Result<(), Box<dyn Error>> {
+        let parent_key = ProcessKey::Event(EventID {
+            timestamp: 1_699_999_999_000,
+            sequence: 10,
+        });
+        let parent = Process {
+            key: parent_key,
+            pid: 7001,
+            ppid: 1,
+            exe: Some(b"/bin/parent".to_vec()),
+            ..Default::default()
+        };
+        let settings = Settings {
+            enrich_script: false,
+            enrich_uid_groups: false,
+            enrich_process_guid: true,
+            ..Settings::default()
+        };
+        let generator = GuidGenerator::for_test();
+        let parent_guid = generator.generate(parent_key).to_string();
+        let events: Rc<RefCell<Vec<Event>>> = Rc::new(RefCell::new(vec![]));
+        let mut c = Coalesce::new(mk_emit_vec(&events));
+        c.settings = settings.clone();
+        c.guid_generator = Some(generator);
+        c.state.processes.insert(parent);
+
+        let record = |id: &str, syscall: u32| {
+            format!(
+                "type=SYSCALL msg=audit({id}): arch=c000003e syscall={syscall} success=yes exit=0 a0=0 a1=0 a2=0 a3=0 items=0 ppid=7001 pid=7002 comm=\"child\" exe=\"/bin/child\" key=(null)\n\
+                 type=EOE msg=audit({id}):\n"
+            )
+        };
+        process_record(&mut c, record("1700000000.001:11", 59))?;
+        let first: serde_json::Value =
+            serde_json::from_str(&event_to_json(events.borrow().last().expect("first event")))?;
+        let first_guid = first["SYSCALL"]["PID"]["GUID"].as_str().unwrap().to_owned();
+        assert_eq!(first["SYSCALL"]["PPID"]["GUID"], parent_guid);
+        assert_eq!(first["SYSCALL"]["SPAWNED_BY"]["GUID"], parent_guid);
+
+        let mut saved = Vec::new();
+        crate::json::to_writer(&mut saved, c.state())?;
+        drop(c);
+        let mut restarted = Coalesce::new(mk_emit_vec(&events))
+            .with_state(crate::json::from_reader(std::io::Cursor::new(saved))?);
+        restarted.settings = settings;
+        restarted.guid_generator = Some(GuidGenerator::for_test());
+        process_record(&mut restarted, record("1700000000.002:12", 1))?;
+        let second: serde_json::Value = serde_json::from_str(&event_to_json(
+            events.borrow().last().expect("second event"),
+        ))?;
+        assert_eq!(second["SYSCALL"]["PID"]["GUID"], first_guid);
+        assert_eq!(second["SYSCALL"]["PPID"]["GUID"], parent_guid);
+
+        process_record(&mut restarted, record("1700000000.003:13", 59))?;
+        let third: serde_json::Value =
+            serde_json::from_str(&event_to_json(events.borrow().last().expect("third event")))?;
+        assert_ne!(third["SYSCALL"]["PID"]["GUID"], first_guid);
+        assert_eq!(third["SYSCALL"]["PPID"]["GUID"], parent_guid);
+        assert_eq!(third["SYSCALL"]["SPAWNED_BY"]["GUID"], first_guid);
+        Ok(())
+    }
+
+    #[test]
+    fn audit_session_guid_enrichment() -> Result<(), Box<dyn Error>> {
+        let events: Rc<RefCell<Vec<Event>>> = Rc::new(RefCell::new(vec![]));
+        let mut c = Coalesce::new(mk_emit_vec(&events));
+        c.settings.enrich_session_guid = true;
+        c.guid_generator = Some(GuidGenerator::for_test());
+        process_record(&mut c, include_bytes!("testdata/record-login.txt"))?;
+        let event: serde_json::Value =
+            serde_json::from_str(&event_to_json(events.borrow().last().unwrap()))?;
+        let expected = GuidGenerator::for_test().session_guid(325).to_string();
+        assert_eq!(event["LOGIN"][0]["SES_GUID"], expected);
+        assert_eq!(event["SYSCALL"]["SES_GUID"], expected);
+        assert!(event["SYSCALL"]["PID"]["GUID"].is_null());
+
+        c.settings.enrich_prefix = Some("enriched_".to_string());
+        process_record(&mut c, include_bytes!("testdata/line-user-acct.txt"))?;
+        let event: serde_json::Value =
+            serde_json::from_str(&event_to_json(events.borrow().last().unwrap()))?;
+        assert_eq!(
+            event["USER_ACCT"]["enriched_ses_guid"],
+            GuidGenerator::for_test().session_guid(1).to_string()
+        );
+        assert!(event["USER_ACCT"]["SES_GUID"].is_null());
+
+        c.settings.enrich_prefix = None;
+        process_record(&mut c, include_bytes!("testdata/record-adjntpval.txt"))?;
+        let event: serde_json::Value =
+            serde_json::from_str(&event_to_json(events.borrow().last().unwrap()))?;
+        assert!(event["SYSCALL"]["SES_GUID"].is_null());
         Ok(())
     }
 

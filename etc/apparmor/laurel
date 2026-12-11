@@ -27,6 +27,8 @@ profile laurel /usr/sbin/laurel flags=(attach_disconnected, complain) {
   @{PROC}/@{pid}/comm r,
   @{PROC}/@{pid}/environ r,
   @{PROC}/@{pid}/stat r,
+  @{PROC}/sys/kernel/random/boot_id r,
+  /etc/machine-id r,
 
   # Re-exec
   /usr/sbin/laurel mrix,
