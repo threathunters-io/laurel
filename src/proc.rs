@@ -245,7 +245,7 @@ impl ProcTable {
             // build parent/child relationships
             for proc in pt.processes.values_mut() {
                 if proc.parent.is_none() {
-                    proc.parent = pt.current.get(&proc.pid).cloned();
+                    proc.parent = pt.current.get(&proc.ppid).cloned();
                 }
             }
         }
