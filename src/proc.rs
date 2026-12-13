@@ -283,30 +283,8 @@ impl ProcTable {
         self.current.get(&pid).and_then(|pk| self.get_key(pk))
     }
 
-    /// Retrieves a process by pid. If the process is not found in the
-    /// shadow process table, an attempt is made to fetch the
-    /// information from another source, i.e. /proc.
-    pub fn get_or_retrieve(&mut self, pid: u32) -> Option<&Process> {
-        if self.get_pid(pid).is_none() {
-            self.insert_from_procfs(pid);
-        }
-        self.get_pid(pid)
-    }
-
     pub fn keys(&self) -> std::collections::btree_map::Keys<'_, ProcessKey, Process> {
         self.processes.keys()
-    }
-
-    /// Fetch process information from procfs, insert into shadow
-    /// process table.
-    pub fn insert_from_procfs(&mut self, pid: u32) -> Option<&Process> {
-        if let Ok(p) = Process::parse_proc(pid) {
-            let key = p.key;
-            self.insert(p);
-            self.processes.get(&key)
-        } else {
-            None
-        }
     }
 
     /// Remove processes that are no longer running and that were not

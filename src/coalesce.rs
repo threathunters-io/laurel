@@ -686,9 +686,12 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
             _ => return,
         };
         if let Value::Number(Number::Dec(pid)) = v {
-            if let Some(proc) = self.state.processes.get_pid(*pid as _) {
+            let pid = *pid as u32;
+            if let Some(proc) = self.state.processes.get_pid(pid) {
                 self.add_record_procinfo(rv, name, proc);
-            } else if let Some(proc) = self.state.processes.get_or_retrieve(*pid as _).cloned() {
+            } else if let Ok(mut proc) = proc::Process::parse_proc(pid) {
+                self.label_exe(proc.exe.as_deref().unwrap_or_default(), &mut proc.labels);
+                self.state.processes.insert(proc.clone());
                 self.add_record_procinfo(rv, name, &proc)
             }
         }
@@ -1242,20 +1245,43 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
         }
 
         // processes from proc table that matches this event
-        let ppid_proc = self.state.processes.get_or_retrieve(ppid).cloned();
+        let mut ppid_proc = self.state.processes.get_pid(ppid).cloned();
+        if ppid_proc.is_none() {
+            if let Ok(mut proc) = proc::Process::parse_proc(ppid) {
+                self.label_exe(proc.exe.as_deref().unwrap_or_default(), &mut proc.labels);
+                self.state.processes.insert(proc.clone());
+                ppid_proc = Some(proc);
+            }
+        }
+
         let ppid_is_init = ppid_proc.as_ref().is_some_and(|p| p.pid == 1 || p.is_init);
-        let pid_proc = self
+        let mut pid_proc = self
             .state
             .processes
             .get_pid(pid)
-            .filter(|p| p.ppid == ppid || ppid_is_init);
+            .filter(|p| p.ppid == ppid || ppid_is_init)
+            .cloned();
+
+        let mut first_per_process = false;
+
+        if let Some(ref mut proc) = pid_proc {
+            if !matches!(proc.key, ProcessKey::Event(_)) {
+                proc.key = ProcessKey::Event(id);
+                self.state.processes.insert(proc.clone());
+                first_per_process = true;
+            }
+        }
 
         let proc;
-        let first_per_process;
 
-        // handle new process
-        if *is_exec || pid_proc.filter(|p| p.exe.as_deref() == exe).is_none() {
-            let previous_self_proc = pid_proc;
+        // handle new process: execve call or exe has changed
+        if *is_exec
+            || pid_proc
+                .as_ref()
+                .filter(|p| p.exe.as_deref() == exe)
+                .is_none()
+        {
+            let previous_self_proc = pid_proc.as_ref();
 
             if let Some(ref p) = ppid_proc {
                 if !p.is_init {
@@ -1310,8 +1336,7 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
             };
             self.state.processes.insert(proc.clone());
         } else {
-            first_per_process = false;
-            proc = pid_proc.cloned().unwrap();
+            proc = pid_proc.unwrap();
         }
 
         *process_key = Some(proc.key);
@@ -2347,7 +2372,6 @@ mod test {
         procfs::PROCTABLE.insert(1, 0);
         procfs::PROCTABLE.insert(3822680, 2342);
         procfs::PROCTABLE.insert(1578539, 3822680);
-        procfs::PROCTABLE.insert(1578539, 3822680);
         procfs::PROCTABLE.insert(1578540, 1578539);
 
         process_record(&mut c, include_bytes!("testdata/fork-sleep-exec.txt")).unwrap();
@@ -2552,7 +2576,6 @@ type=EOE msg=audit(1740992884.191:7058722):
     ///
     /// See discussion in #309.
     #[test]
-    #[should_panic(expected = "PID enrichment does not contain event ID")]
     fn keep_first_seen_in_procfs() {
         use crate::procfs;
 
