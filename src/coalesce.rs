@@ -2545,6 +2545,77 @@ type=EOE msg=audit(1740992884.191:7058722):
         assert!(event_to_json(&event).contains(r#"LABELS":["emacs"]"#));
     }
 
+    /// If a process that has been observed from /proc before
+    /// processing its first event has its events filtered,
+    /// `filter.keep-first-per-process` (i.s.
+    /// `Settings::filter_first_per_process`) should still be honored.
+    ///
+    /// See discussion in #309.
+    #[test]
+    #[should_panic(expected = "PID enrichment does not contain event ID")]
+    fn keep_first_seen_in_procfs() {
+        use crate::procfs;
+
+        let bogus_event_id = "1791187988.570:3040";
+        let event_id = "1791187988.571:3046";
+        let extra_event_id = "1791187988.580:3240";
+
+        let exe = "/var/lib/rancher/rke2/data/v1.35.7-rke2r1-74310658583d/bin/runc";
+        let ppid = 3242;
+        let pid = 170854;
+
+        let events = Rc::new(RefCell::new(vec![]));
+        let mut c = Coalesce::new(mk_emit_vec(&events));
+        c.settings.label_exe = Some(LabelMatcher::new(&[("/bin/runc$", "runc")]).unwrap());
+        c.settings.filter_labels.insert(b"runc".to_vec());
+        c.settings.filter_first_per_process = false;
+        c.initialize().expect("failed to initialize");
+
+        procfs::PROCTABLE.insert(pid, ppid);
+        procfs::PROCTABLE.set_exe(pid, exe.as_bytes());
+
+        // Force pid into shadow process table by mentioning the pid in another event
+        c.process_line(format!(r#"type=SYSCALL msg=audit({bogus_event_id}): arch=c000003e syscall=321 success=yes exit=22 a0=5 a1=c00019c210 a2=98 a3=0 items=0 ppid={pid} pid=300000 comm="foo" exe="bar"
+"#).as_bytes()
+        ).expect("error while processing bogus message");
+
+        c.process_line(format!(
+            r#"type=SYSCALL msg=audit({event_id}): arch=c000003e syscall=321 success=yes exit=22 a0=5 a1=c00019c210 a2=98 a3=0 items=0 ppid={ppid} pid={pid} auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="runc" exe="{exe}" subj=kernel key=(null)
+"#
+        ).as_bytes())
+            .expect("wrror while processing real message");
+
+        c.process_line(format!(
+            r#"type=SYSCALL msg=audit({extra_event_id}): arch=c000003e syscall=321 success=yes exit=22 a0=5 a1=c00019c210 a2=98 a3=0 items=0 ppid={ppid} pid={pid} auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="runc" exe="{exe}" subj=kernel key=(null)
+"#
+        ).as_bytes()).expect("error while processing extra message");
+
+        c.flush_all();
+
+        let events = events.borrow().clone();
+
+        assert!(
+            find_event(&events, bogus_event_id).is_some(),
+            "{extra_event_id} should be filtered but isn't."
+        );
+        let event =
+            find_event(&events, event_id).unwrap_or_else(|| panic!("Did not find {event_id}"));
+        let output = event_to_json(&event);
+        println!("{output}");
+        assert!(
+            output.contains(&format!(r#""PID":{{"EVENT_ID":"{event_id}""#)),
+            "PID enrichment does not contain event IDa"
+        );
+        assert!(
+            output.contains(r#"LABELS":["runc"]"#),
+            "Process has no label"
+        );
+        assert!(
+            find_event(&events, extra_event_id).is_none(),
+            "{extra_event_id} should be filtered but isn't."
+        );
+    }
+
     #[test]
     fn exe_hash() -> Result<(), Box<dyn Error>> {
         let binary_str = "/dev/null";
