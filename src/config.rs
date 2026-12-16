@@ -537,7 +537,7 @@ read-users = ["splunk"]
 "#,
         )
         .unwrap();
-        println!("{:#?}", &c);
+        println!("{:#?}", c);
         assert_eq!(c.user, Some("somebody".to_string()));
         assert_eq!(
             c.directory,

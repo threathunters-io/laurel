@@ -2,7 +2,7 @@
 title: laurel
 section: 8
 header: System Administration Utilities
-footer: laurel 0.8.2
+footer: laurel 0.8.3
 ---
 
 # NAME
@@ -210,8 +210,8 @@ associated with those processes. These labels can be propagated from
 parent to child processes.
 
 - `label-exe.<regexp> = <label-name>`: Regular expressions/label
-  mappings applied to binary executables (`SYSCALL.exe`) on `execve`
-  calls. Default: none
+  mappings applied to binary executables (`SYSCALL.exe`) when Laurel
+  first sees a process. Default: none
 - `label-argv.<regexp> = <label-name>`: Regular expressions/label
   mappings applied to the command line (`EXECVE.a*`) on `execve`
   calls. Default: none

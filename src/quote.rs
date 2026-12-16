@@ -143,7 +143,7 @@ mod test {
 
     fn uri_escaped(value: &[u8]) -> String {
         let mut buf = Vec::with_capacity(value.len());
-        URIEscapeWriter(&mut buf).write(value).unwrap();
+        URIEscapeWriter(&mut buf).write_all(value).unwrap();
         String::from_utf8(buf).unwrap()
     }
 

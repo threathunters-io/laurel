@@ -181,7 +181,7 @@ mod test {
         let td = mkdtemp(&temp_dir().join("laurel-test-XXXXXXXX")).expect("can't create temp dir");
         let mut fr = FileRotate::new(td.join("logfile"));
         fr.rotate().expect("rotate");
-        fr.write(b"asdf").expect("write");
+        fr.write_all(b"asdf").expect("write");
         fr.flush().expect("flush");
         std::fs::remove_dir_all(td).expect("remove_dir_all");
     }
@@ -200,7 +200,7 @@ mod test {
             !td.join("logfile").exists(),
             "after rotate, logfile should no longer exist"
         );
-        fr.write(b"asdf").expect("write");
+        fr.write_all(b"asdf").expect("write");
         fr.flush().expect("flush");
         assert!(
             td.join("logfile").exists(),

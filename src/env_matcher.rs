@@ -114,7 +114,7 @@ COLORTERM=truecolor
 LD_PRELOAD=/dev/null
 =
 "#
-        .into_iter()
+        .iter()
         .map(|c| if *c == b'\n' { 0 } else { *c })
         .collect();
     }

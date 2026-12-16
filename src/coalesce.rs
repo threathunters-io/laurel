@@ -207,8 +207,10 @@ impl ExeHashCache {
 pub struct Coalesce<'a, 'ev> {
     /// Serializable state
     state: State<'ev>,
-    /// Timestamp for next cleanup
+    /// Timestamp for next regular cleanup
     next_expire: Option<u64>,
+    /// Latest event timestamp processed
+    last_ts: Option<u64>,
     /// Output function
     emit_fn: Box<dyn 'a + FnMut(&Event<'ev>)>,
     /// Cache for exe hashes
@@ -478,6 +480,7 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
         Coalesce {
             state: State::default(),
             next_expire: None,
+            last_ts: None,
             emit_fn: Box::new(emit_fn),
             exe_hash_cache: None,
             guid_generator: None,
@@ -599,9 +602,9 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
         Ok(())
     }
 
-    /// Flush out events
+    /// Emit events older than `EXPIRE_INFLIGHT_TIMEOUT`
     ///
-    /// Called every EXPIRE_PERIOD ms and when Coalesce is destroyed.
+    /// Called every `EXPIRE_PERIOD` ms and when `flush` is called.
     fn expire_inflight(&mut self, now: u64) {
         let mut events = vec![];
         self.state.inflight.retain(|EventKey(_, id), event| {
@@ -633,7 +636,10 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
         if let (true, Some(generator)) = (self.settings.enrich_process_guid, &self.guid_generator) {
             m.push((
                 "GUID".into(),
-                generator.generate(proc.key).to_string().into(),
+                generator
+                    .generate(proc.guid_key.unwrap_or(proc.key))
+                    .to_string()
+                    .into(),
             ));
         }
         if name == b"pid" {
@@ -707,9 +713,12 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
             _ => return,
         };
         if let Value::Number(Number::Dec(pid)) = v {
-            if let Some(proc) = self.state.processes.get_pid(*pid as _) {
+            let pid = *pid as u32;
+            if let Some(proc) = self.state.processes.get_pid(pid) {
                 self.add_record_procinfo(rv, name, proc);
-            } else if let Some(proc) = self.state.processes.get_or_retrieve(*pid as _).cloned() {
+            } else if let Ok(mut proc) = proc::Process::parse_proc(pid) {
+                self.label_exe(proc.exe.as_deref().unwrap_or_default(), &mut proc.labels);
+                self.state.processes.insert(proc.clone());
                 self.add_record_procinfo(rv, name, &proc)
             }
         }
@@ -878,7 +887,10 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
                     {
                         m.push((
                             "GUID".into(),
-                            generator.generate(spawner_key).to_string().into(),
+                            generator
+                                .generate(spawner_proc.guid_key.unwrap_or(spawner_key))
+                                .to_string()
+                                .into(),
                         ));
                     }
                     m.push(("pid".into(), Value::from(spawner_proc.pid as i64)));
@@ -1295,20 +1307,45 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
         }
 
         // processes from proc table that matches this event
-        let ppid_proc = self.state.processes.get_or_retrieve(ppid).cloned();
+        let mut ppid_proc = self.state.processes.get_pid(ppid).cloned();
+        if ppid_proc.is_none() {
+            if let Ok(mut proc) = proc::Process::parse_proc(ppid) {
+                self.label_exe(proc.exe.as_deref().unwrap_or_default(), &mut proc.labels);
+                self.state.processes.insert(proc.clone());
+                ppid_proc = Some(proc);
+            }
+        }
+
         let ppid_is_init = ppid_proc.as_ref().is_some_and(|p| p.pid == 1 || p.is_init);
-        let pid_proc = self
+        let mut pid_proc = self
             .state
             .processes
             .get_pid(pid)
-            .filter(|p| p.ppid == ppid || ppid_is_init);
+            .filter(|p| p.ppid == ppid || ppid_is_init)
+            .cloned();
+
+        let mut first_per_process = false;
+
+        if let Some(ref mut proc) = pid_proc {
+            if !*is_exec && proc.exe.as_deref() == exe && !matches!(proc.key, ProcessKey::Event(_))
+            {
+                proc.guid_key.get_or_insert(proc.key);
+                proc.key = ProcessKey::Event(id);
+                self.state.processes.insert(proc.clone());
+                first_per_process = true;
+            }
+        }
 
         let proc;
-        let first_per_process;
 
-        // handle new process
-        if *is_exec || pid_proc.filter(|p| p.exe.as_deref() == exe).is_none() {
-            let previous_self_proc = pid_proc;
+        // handle new process: execve call or exe has changed
+        if *is_exec
+            || pid_proc
+                .as_ref()
+                .filter(|p| p.exe.as_deref() == exe)
+                .is_none()
+        {
+            let previous_self_proc = pid_proc.as_ref();
 
             if let Some(ref p) = ppid_proc {
                 if !p.is_init {
@@ -1319,9 +1356,9 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
                 if let Some(p) = previous_self_proc {
                     self.propagate_labels(p, &mut labels);
                 }
-                if let Some(exe) = exe {
-                    self.label_exe(exe, &mut labels)
-                }
+            }
+            if let Some(exe) = exe {
+                self.label_exe(exe, &mut labels)
             }
 
             let mut container_info = None;
@@ -1350,6 +1387,7 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
             first_per_process = true;
             proc = Process {
                 key: ProcessKey::Event(id),
+                guid_key: None,
                 parent: ppid_proc.as_ref().map(|p| p.key),
                 previous_self: previous_self_proc.map(|p| p.key),
                 pid,
@@ -1363,8 +1401,7 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
             };
             self.state.processes.insert(proc.clone());
         } else {
-            first_per_process = false;
-            proc = pid_proc.cloned().unwrap();
+            proc = pid_proc.unwrap();
         }
 
         *process_key = Some(proc.key);
@@ -1374,7 +1411,7 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
             .intersection(&self.settings.filter_labels)
             .next()
             .is_some();
-        *filter_event &= !(first_per_process && !self.settings.filter_first_per_process);
+        *filter_event &= !first_per_process || self.settings.filter_first_per_process;
 
         // No point in adding translations / enrichments to record if
         // we are going to filter anyway.
@@ -1476,6 +1513,10 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
         let mut msg = parse(line, skip_enriched).map_err(CoalesceError::Parse)?;
         let event_key = EventKey(msg.node.clone(), msg.id);
 
+        if self.last_ts.unwrap_or_default() < msg.id.timestamp {
+            self.last_ts = Some(msg.id.timestamp);
+        }
+
         // clean out state every EXPIRE_PERIOD
         match self.next_expire {
             Some(t) if t < msg.id.timestamp => {
@@ -1552,15 +1593,21 @@ impl<'a, 'ev> Coalesce<'a, 'ev> {
         Ok(())
     }
 
-    /// Flush all in-flight event data, including partial events
+    /// Flush in-flight event data and list of recently processed
+    /// event IDs.
     pub fn flush(&mut self) {
-        self.expire_inflight(u64::MAX);
+        if let Some(last_ts) = self.last_ts {
+            self.expire_inflight(last_ts);
+            self.expire_done(last_ts);
+            self.next_expire = Some(last_ts + EXPIRE_PERIOD);
+        }
     }
-}
 
-impl Drop for Coalesce<'_, '_> {
-    fn drop(&mut self) {
-        self.flush();
+    /// Flush all event data, including all partial events.
+    pub fn flush_all(&mut self) {
+        self.expire_inflight(u64::MAX);
+        self.state.done.clear();
+        self.next_expire = None;
     }
 }
 
@@ -1678,6 +1725,98 @@ mod test {
         assert_ne!(third["SYSCALL"]["PID"]["GUID"], first_guid);
         assert_eq!(third["SYSCALL"]["PPID"]["GUID"], parent_guid);
         assert_eq!(third["SYSCALL"]["SPAWNED_BY"]["GUID"], first_guid);
+        Ok(())
+    }
+
+    #[test]
+    fn observed_process_guid_survives_first_event() -> Result<(), Box<dyn Error>> {
+        let events: Rc<RefCell<Vec<Event>>> = Rc::new(RefCell::new(vec![]));
+        let mut c = Coalesce::new(mk_emit_vec(&events));
+        c.settings.enrich_process_guid = true;
+        c.settings.enrich_script = false;
+        c.settings.enrich_uid_groups = false;
+        c.guid_generator = Some(GuidGenerator::for_test());
+        let observed_key = ProcessKey::Observed {
+            time: 1_699_999_999_000,
+            pid: 7701,
+        };
+        c.state.processes.insert(Process {
+            key: observed_key,
+            pid: 7701,
+            ppid: 1,
+            exe: Some(b"/bin/parent".to_vec()),
+            ..Default::default()
+        });
+        let record = |id: &str, pid: u32, ppid: u32, syscall: u32, exe: &str| {
+            format!(
+                "type=SYSCALL msg=audit({id}): arch=c000003e syscall={syscall} success=yes exit=0 a0=0 a1=0 a2=0 a3=0 items=0 ppid={ppid} pid={pid} comm=\"test\" exe=\"{exe}\" key=(null)\n\
+                 type=EOE msg=audit({id}):\n"
+            )
+        };
+        process_record(
+            &mut c,
+            record("1700000000.001:11", 7702, 7701, 1, "/bin/child"),
+        )?;
+        let child: serde_json::Value =
+            serde_json::from_str(&event_to_json(events.borrow().last().unwrap()))?;
+        let parent_guid = child["SYSCALL"]["PPID"]["GUID"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        process_record(
+            &mut c,
+            record("1700000000.002:12", 7701, 1, 1, "/bin/parent"),
+        )?;
+        let parent: serde_json::Value =
+            serde_json::from_str(&event_to_json(events.borrow().last().unwrap()))?;
+        assert_eq!(parent["SYSCALL"]["PID"]["GUID"], parent_guid);
+
+        let mut saved = Vec::new();
+        crate::json::to_writer(&mut saved, c.state())?;
+        drop(c);
+        let mut c = Coalesce::new(mk_emit_vec(&events))
+            .with_state(crate::json::from_reader(std::io::Cursor::new(saved))?);
+        c.settings.enrich_process_guid = true;
+        c.settings.enrich_script = false;
+        c.settings.enrich_uid_groups = false;
+        c.guid_generator = Some(GuidGenerator::for_test());
+
+        process_record(&mut c, record("1700000000.003:13", 7701, 1, 59, "/bin/new"))?;
+        let exec: serde_json::Value =
+            serde_json::from_str(&event_to_json(events.borrow().last().unwrap()))?;
+        assert_ne!(exec["SYSCALL"]["PID"]["GUID"], parent_guid);
+        assert_eq!(exec["SYSCALL"]["SPAWNED_BY"]["GUID"], parent_guid);
+        Ok(())
+    }
+
+    #[test]
+    fn observed_process_first_event_exec_spawner_guid() -> Result<(), Box<dyn Error>> {
+        let events: Rc<RefCell<Vec<Event>>> = Rc::new(RefCell::new(vec![]));
+        let mut c = Coalesce::new(mk_emit_vec(&events));
+        c.settings.enrich_process_guid = true;
+        c.settings.enrich_script = false;
+        c.settings.enrich_uid_groups = false;
+        c.guid_generator = Some(GuidGenerator::for_test());
+        let key = ProcessKey::Observed {
+            time: 1_699_999_999_000,
+            pid: 7801,
+        };
+        c.state.processes.insert(Process {
+            key,
+            pid: 7801,
+            ppid: 1,
+            exe: Some(b"/bin/old".to_vec()),
+            ..Default::default()
+        });
+        process_record(&mut c, br#"type=SYSCALL msg=audit(1700000000.001:11): arch=c000003e syscall=59 success=yes exit=0 a0=0 a1=0 a2=0 a3=0 items=0 ppid=1 pid=7801 comm="test" exe="/bin/new" key=(null)
+type=EOE msg=audit(1700000000.001:11):
+"#)?;
+        let event: serde_json::Value =
+            serde_json::from_str(&event_to_json(events.borrow().last().unwrap()))?;
+        let previous = GuidGenerator::for_test().generate(key).to_string();
+        assert_eq!(event["SYSCALL"]["SPAWNED_BY"]["GUID"], previous);
+        assert_ne!(event["SYSCALL"]["PID"]["GUID"], previous);
         Ok(())
     }
 
@@ -2064,6 +2203,16 @@ mod test {
         drop(c);
         assert!(event_to_json(ec.borrow().as_ref().unwrap()).contains(r#"LABELS":["recon"]"#));
 
+        // A process that is first seen on a syscall other than execve
+        let mut c = Coalesce::new(mk_emit(&ec));
+        c.settings.label_exe = Some(LabelMatcher::new(&[("strace", "tracer")])?);
+        process_record(
+            &mut c,
+            strip_enriched(include_bytes!("testdata/record-ptrace.txt")),
+        )?;
+        drop(c);
+        assert!(event_to_json(ec.borrow().as_ref().unwrap()).contains(r#"LABELS":["tracer"]"#));
+
         Ok(())
     }
 
@@ -2439,10 +2588,7 @@ mod test {
         c.settings = s;
 
         process_record(&mut c, include_bytes!("testdata/proc-trace-dpkg-l.txt")).unwrap();
-
-        drop(c);
-
-        // process_record(&mut c, include_bytes!("testdata/proc-trace-dpkg-l.txt")).unwrap();
+        c.flush_all();
 
         let events = events.borrow();
 
@@ -2478,11 +2624,10 @@ mod test {
         procfs::PROCTABLE.insert(1, 0);
         procfs::PROCTABLE.insert(3822680, 2342);
         procfs::PROCTABLE.insert(1578539, 3822680);
-        procfs::PROCTABLE.insert(1578539, 3822680);
         procfs::PROCTABLE.insert(1578540, 1578539);
-        process_record(&mut c, include_bytes!("testdata/fork-sleep-exec.txt")).unwrap();
 
-        drop(c);
+        process_record(&mut c, include_bytes!("testdata/fork-sleep-exec.txt")).unwrap();
+        c.flush_all();
 
         let events = events.borrow();
 
@@ -2674,6 +2819,76 @@ type=EOE msg=audit(1740992884.191:7058722):
         let event = find_event(&events, id).unwrap_or_else(|| panic!("Did not find {id}"));
         println!("{}", event_to_json(&event));
         assert!(event_to_json(&event).contains(r#"LABELS":["emacs"]"#));
+    }
+
+    /// If a process that has been observed from /proc before
+    /// processing its first event has its events filtered,
+    /// `filter.keep-first-per-process` (i.s.
+    /// `Settings::filter_first_per_process`) should still be honored.
+    ///
+    /// See discussion in #309.
+    #[test]
+    fn keep_first_seen_in_procfs() {
+        use crate::procfs;
+
+        let bogus_event_id = "1791187988.570:3040";
+        let event_id = "1791187988.571:3046";
+        let extra_event_id = "1791187988.580:3240";
+
+        let exe = "/var/lib/rancher/rke2/data/v1.35.7-rke2r1-74310658583d/bin/runc";
+        let ppid = 3242;
+        let pid = 170854;
+
+        let events = Rc::new(RefCell::new(vec![]));
+        let mut c = Coalesce::new(mk_emit_vec(&events));
+        c.settings.label_exe = Some(LabelMatcher::new(&[("/bin/runc$", "runc")]).unwrap());
+        c.settings.filter_labels.insert(b"runc".to_vec());
+        c.settings.filter_first_per_process = false;
+        c.initialize().expect("failed to initialize");
+
+        procfs::PROCTABLE.insert(pid, ppid);
+        procfs::PROCTABLE.set_exe(pid, exe.as_bytes());
+
+        // Force pid into shadow process table by mentioning the pid in another event
+        c.process_line(format!(r#"type=SYSCALL msg=audit({bogus_event_id}): arch=c000003e syscall=321 success=yes exit=22 a0=5 a1=c00019c210 a2=98 a3=0 items=0 ppid={pid} pid=300000 comm="foo" exe="bar"
+"#).as_bytes()
+        ).expect("error while processing bogus message");
+
+        c.process_line(format!(
+            r#"type=SYSCALL msg=audit({event_id}): arch=c000003e syscall=321 success=yes exit=22 a0=5 a1=c00019c210 a2=98 a3=0 items=0 ppid={ppid} pid={pid} auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="runc" exe="{exe}" subj=kernel key=(null)
+"#
+        ).as_bytes())
+            .expect("wrror while processing real message");
+
+        c.process_line(format!(
+            r#"type=SYSCALL msg=audit({extra_event_id}): arch=c000003e syscall=321 success=yes exit=22 a0=5 a1=c00019c210 a2=98 a3=0 items=0 ppid={ppid} pid={pid} auid=4294967295 uid=0 gid=0 euid=0 suid=0 fsuid=0 egid=0 sgid=0 fsgid=0 tty=(none) ses=4294967295 comm="runc" exe="{exe}" subj=kernel key=(null)
+"#
+        ).as_bytes()).expect("error while processing extra message");
+
+        c.flush_all();
+
+        let events = events.borrow().clone();
+
+        assert!(
+            find_event(&events, bogus_event_id).is_some(),
+            "{extra_event_id} should be filtered but isn't."
+        );
+        let event =
+            find_event(&events, event_id).unwrap_or_else(|| panic!("Did not find {event_id}"));
+        let output = event_to_json(&event);
+        println!("{output}");
+        assert!(
+            output.contains(&format!(r#""PID":{{"EVENT_ID":"{event_id}""#)),
+            "PID enrichment does not contain event IDa"
+        );
+        assert!(
+            output.contains(r#"LABELS":["runc"]"#),
+            "Process has no label"
+        );
+        assert!(
+            find_event(&events, extra_event_id).is_none(),
+            "{extra_event_id} should be filtered but isn't."
+        );
     }
 
     #[test]
