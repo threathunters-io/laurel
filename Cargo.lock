@@ -540,11 +540,10 @@ dependencies = [
 
 [[package]]
 name = "linux-audit-parser"
-version = "0.2.8"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf4c602a74332dcd29e9e8decf85d49057f69ec07c48c1a31878063cad6dd112"
+checksum = "4649343ca12aee2ad095531b1efdf8c912fba18db9110657ff6047819a8ff701"
 dependencies = [
- "indexmap",
  "lazy_static",
  "nom 8.0.0",
  "serde",
