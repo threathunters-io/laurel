@@ -34,7 +34,7 @@ thiserror = "2"
 anyhow = "1"
 faster-hex = ">= 0.9"
 sha2 = { version = ">= 0.10", default-features = false }
-linux-audit-parser = "0.2.6"
+linux-audit-parser = "0.3.0"
 serde_with = { version = "3", default-features = false, features = ["macros"] }
 serde_bytes = "0.11.15"
 ipnetwork = "0.21.1"
