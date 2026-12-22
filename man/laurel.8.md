@@ -72,6 +72,10 @@ This section contains basic operation parameters.
   a dedicated user as soon as possible. Default: unset
 - `directory`: The base directory into which all files are written.
   Default: `.` (current directory)
+- `directory-permissions`: Permissions for the directory, set on every
+  start. Note that setting tight permissions may prevent consumers
+  from accessing the audit log even though `auditlog.read-*` may be
+  set correctly. Default: 0o755.
 - `statusreport-period`: How often stats are written to Syslog, in
   seconds. Default: unset
 - `input`: `laurel` can consume audit events from standard input or

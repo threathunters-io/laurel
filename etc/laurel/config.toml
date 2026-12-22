@@ -2,6 +2,9 @@
 directory = "/var/log/laurel"
 # Drop privileges from root to this user
 user = "_laurel"
+# Permissions for the directory, set on every start.
+directory-permissions = 0o755
+
 # The periodical time window in seconds for status information to be printed to Syslog.
 # Status report includes the running version, config and parsing stats.
 # Default is 0 --> no status reports.

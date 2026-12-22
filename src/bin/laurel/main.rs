@@ -590,7 +590,7 @@ fn run_app() -> Result<(), anyhow::Error> {
     }
     chown(&dir, Some(runas_user.uid), Some(runas_user.gid))
         .with_context(|| format!("chown: {}", dir.to_string_lossy()))?;
-    fs::set_permissions(&dir, PermissionsExt::from_mode(0o755))
+    fs::set_permissions(&dir, PermissionsExt::from_mode(config.dir_permissions))
         .with_context(|| format!("chmod: {}", dir.to_string_lossy()))?;
 
     let statefile_path = config.state.file.as_ref().map(|f| dir.join(f));
