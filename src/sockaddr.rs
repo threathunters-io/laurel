@@ -92,7 +92,7 @@ fn get_sock<T: Sized>(buf: &[u8]) -> Result<T, SocketAddrError> {
     if buf.len() < std::mem::size_of::<T>() {
         Err(SocketAddrError::BufferTooShort)
     } else {
-        let sa = unsafe { std::ptr::read(&buf[0] as *const _ as _) };
+        let sa = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<T>()) };
         Ok(sa)
     }
 }
