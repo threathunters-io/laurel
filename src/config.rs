@@ -345,10 +345,16 @@ impl Visitor<'_> for InputVisitor {
     }
 }
 
+fn default_dir_permissions() -> u32 {
+    0o755
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Config {
     pub user: Option<String>,
     pub directory: Option<PathBuf>,
+    #[serde(default = "default_dir_permissions", rename = "directory-permissions")]
+    pub dir_permissions: u32,
     #[serde(default)]
     pub input: Input,
     #[serde(default, rename = "statusreport-period")]
@@ -380,6 +386,7 @@ impl Default for Config {
         Config {
             user: None,
             directory: Some(".".into()),
+            dir_permissions: default_dir_permissions(),
             input: Input::Stdin,
             statusreport_period: None,
             marker: None,
