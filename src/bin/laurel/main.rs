@@ -485,12 +485,15 @@ fn re_exec() -> ! {
 
     log::info!("Restarting...");
     let args = env::args_os().collect::<Vec<_>>();
-    let current_exe = env::current_exe().unwrap_or_else(|_| args[0].clone().into());
-    let e = std::process::Command::new(&current_exe)
-        .args(args)
+    let capabilities = [Capability::CAP_SYS_PTRACE, Capability::CAP_DAC_READ_SEARCH].into();
+    if let Err(e) = caps::set(None, CapSet::Ambient, &capabilities) {
+        log::warn!("could not set ambient capabilities: {e}");
+    }
+    let e = std::process::Command::new(&args[0])
+        .args(&args[1..])
         .envs(env::vars_os())
         .exec();
-    log::error!("Failed to re-exec {}: {e}", current_exe.to_string_lossy());
+    log::error!("Failed to re-exec {}: {e}", args[0].to_string_lossy());
     std::process::exit(1);
 }
 
