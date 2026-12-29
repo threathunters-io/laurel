@@ -717,6 +717,8 @@ fn run_app() -> Result<(), anyhow::Error> {
             feed_input_buffer(&mut input, &mut coalesce, &mut error_logger);
             if let Some(p) = statefile_path.as_ref() {
                 write_state(p, coalesce.state());
+            } else {
+                coalesce.flush_all();
             }
             re_exec();
         }
@@ -758,9 +760,11 @@ fn run_app() -> Result<(), anyhow::Error> {
         }
     }
 
-    coalesce.flush();
     if let Some(p) = statefile_path.as_ref() {
+        coalesce.flush();
         write_state(p, coalesce.state());
+    } else {
+        coalesce.flush_all();
     }
 
     report.log_exit(&config, &args[0]);

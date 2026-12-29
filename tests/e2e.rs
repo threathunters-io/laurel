@@ -174,3 +174,81 @@ fn reexec_all_events() {
 
     fs::remove_dir_all(&dir).ok();
 }
+
+/// Without a state file, an event that is not complete yet has to be
+/// written before laurel restarts or exits. The restart also has to
+/// work if the binary was replaced, with the same arguments.
+#[test]
+fn restart_and_exit_without_state_file() {
+    for restart in [true, false] {
+        let dir = mkdtemp(&Path::new(env!("CARGO_TARGET_TMPDIR")).join("laurel-nostate-XXXXXX"))
+            .expect("mkdtemp");
+        let config = dir.join("config.toml");
+        let bin = dir.join("laurel");
+        fs::hard_link(env!("CARGO_BIN_EXE_laurel"), &bin).expect("link laurel");
+        let auditlog = dir.join("audit.log");
+        fs::write(
+            &config,
+            format!(
+                "directory = \"{}\"\n\n[auditlog]\nfile = \"audit.log\"\n\n[state]\nfile = \"\"\n",
+                dir.display()
+            ),
+        )
+        .expect("write config");
+
+        let (mut ours, theirs) = UnixStream::pair().expect("socketpair");
+        let mut child = Command::new(&bin)
+            .arg("-c")
+            .arg(&config)
+            .stdin(Stdio::from(OwnedFd::from(theirs)))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn laurel");
+        let mut stderr = Stderr::new(child.stderr.take().unwrap());
+
+        let ts = time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let id = |serial: u64| format!("{ts}.000:{serial}");
+        let mut expected = BTreeSet::from([id(1), id(2)]);
+
+        // Event 2 is missing its EOE line.
+        ours.write_all(event(ts, 1).as_bytes()).unwrap();
+        let incomplete = event(ts, 2);
+        let syscall = incomplete.split_inclusive('\n').next().unwrap();
+        ours.write_all(syscall.as_bytes()).unwrap();
+        wait_for_ids(&auditlog, &BTreeSet::from([id(1)]));
+
+        if restart {
+            let cmdline = format!("/proc/{}/cmdline", child.id());
+            let args = |s: Vec<u8>| {
+                s.split(|c| *c == 0)
+                    .skip(1)
+                    .map(Vec::from)
+                    .collect::<Vec<_>>()
+            };
+            let before = args(fs::read(&cmdline).expect("read cmdline"));
+
+            // Replace the binary like an upgrade does.
+            fs::remove_file(&bin).expect("remove laurel");
+            fs::hard_link(env!("CARGO_BIN_EXE_laurel"), &bin).expect("link laurel");
+
+            kill(Pid::from_raw(child.id() as i32), Signal::SIGHUP).expect("send SIGHUP");
+            // The signal does not interrupt the buffered read.
+            ours.write_all(event(ts, 3).as_bytes()).unwrap();
+            expected.insert(id(3));
+            assert!(
+                stderr.wait_for("Restarting", 10) && stderr.wait_for("Started ", 10),
+                "laurel did not restart:\n{}",
+                stderr.text()
+            );
+            let after = args(fs::read(&cmdline).expect("read cmdline"));
+            assert_eq!(after, before, "arguments after restart");
+        }
+
+        drop(ours);
+        let status = child.wait().expect("wait");
+        assert!(status.success(), "laurel exited with {status}");
+        assert_eq!(logged_ids(&auditlog), expected, "restart: {restart}");
+        fs::remove_dir_all(&dir).ok();
+    }
+}
