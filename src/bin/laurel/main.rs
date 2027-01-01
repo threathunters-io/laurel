@@ -485,12 +485,15 @@ fn re_exec() -> ! {
 
     log::info!("Restarting...");
     let args = env::args_os().collect::<Vec<_>>();
-    let current_exe = env::current_exe().unwrap_or_else(|_| args[0].clone().into());
-    let e = std::process::Command::new(&current_exe)
-        .args(args)
+    let capabilities = [Capability::CAP_SYS_PTRACE, Capability::CAP_DAC_READ_SEARCH].into();
+    if let Err(e) = caps::set(None, CapSet::Ambient, &capabilities) {
+        log::warn!("could not set ambient capabilities: {e}");
+    }
+    let e = std::process::Command::new(&args[0])
+        .args(&args[1..])
         .envs(env::vars_os())
         .exec();
-    log::error!("Failed to re-exec {}: {e}", current_exe.to_string_lossy());
+    log::error!("Failed to re-exec {}: {e}", args[0].to_string_lossy());
     std::process::exit(1);
 }
 
@@ -714,6 +717,8 @@ fn run_app() -> Result<(), anyhow::Error> {
             feed_input_buffer(&mut input, &mut coalesce, &mut error_logger);
             if let Some(p) = statefile_path.as_ref() {
                 write_state(p, coalesce.state());
+            } else {
+                coalesce.flush_all();
             }
             re_exec();
         }
@@ -755,9 +760,11 @@ fn run_app() -> Result<(), anyhow::Error> {
         }
     }
 
-    coalesce.flush();
     if let Some(p) = statefile_path.as_ref() {
+        coalesce.flush();
         write_state(p, coalesce.state());
+    } else {
+        coalesce.flush_all();
     }
 
     report.log_exit(&config, &args[0]);
